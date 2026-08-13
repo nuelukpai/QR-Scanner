@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QR Scanner</title>
+<!--
+  ═══════════════════════════════════════════════════════════════════════
+  STANDALONE QR SCANNER — hosted OUTSIDE Apps Script (e.g. GitHub Pages).
+  ═══════════════════════════════════════════════════════════════════════
+  WHY THIS FILE EXISTS: Google Apps Script serves every HtmlService web app
+  inside a sandboxed iframe that is never granted camera permission —
+  navigator.mediaDevices.getUserMedia() (live camera video) is rejected
+  immediately there, no matter what the code does. Google's own docs
+  confirm this and recommend exactly this pattern: host the camera
+  functionality on a separate domain, open it in a new tab, and post the
+  result back to the Apps Script window. See:
+  https://developers.google.com/apps-script/guides/support/troubleshooting
+  (search "Permissions policy violation").
+
+  HOW IT'S USED: the Apps Script app's "Scan QR Code" button opens THIS
+  page in a new browser tab/window via window.open(...), passing its own
+  origin as a URL parameter (?opener=...). This page is a normal top-level
+  page (not an iframe), so getUserMedia() works with a real permission
+  prompt. Once it decodes a QR code, it posts the result back to the
+  window that opened it and closes itself automatically.
+
+  This file has ZERO dependency on your Apps Script project's data or
+  logic — it only ever sees whatever text is encoded in the QR code
+  itself, and hands that text back verbatim. It doesn't know or care what
+  a "Reference ID" is.
+-->
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    background: #0b0f14;
+    color: #fff;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .wrap { width: 100%; max-width: 480px; text-align: center; }
+  h1 { font-size: 18px; font-weight: 700; margin: 0 0 16px; }
+  .video-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    background: #111;
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  video { width: 100%; height: 100%; object-fit: cover; }
+  .frame {
+    position: absolute; inset: 12%;
+    border: 3px solid #4fc3f7;
+    border-radius: 14px;
+    box-shadow: 0 0 0 2000px rgba(0,0,0,0.4);
+    pointer-events: none;
+  }
+  .hint { margin-top: 14px; font-size: 13px; color: #9aa5b1; }
+  .message {
+    display: flex; flex-direction: column; align-items: center; gap: 12px;
+    padding: 40px 10px;
+  }
+  .message .icon { font-size: 40px; }
+  .message p { font-size: 14px; color: #cbd3db; line-height: 1.5; margin: 0; max-width: 360px; }
+  button {
+    font-size: 15px; font-weight: 600; padding: 12px 22px; border-radius: 8px;
+    border: none; cursor: pointer; margin-top: 6px;
+  }
+  .btn-primary { background: #4fc3f7; color: #05202b; }
+  .btn-secondary { background: #263340; color: #fff; }
+  .success .icon { color: #4caf50; }
+  .error .icon { color: #ef5350; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Scan QR Code</h1>
+
+    <div id="scanScreen">
+      <div class="video-wrap">
+        <video id="video" playsinline muted autoplay></video>
+        <div class="frame"></div>
+      </div>
+      <div class="hint" id="hint">Starting camera…</div>
+      <canvas id="canvas" style="display:none;"></canvas>
+    </div>
+
+    <div id="messageScreen" class="message" style="display:none;">
+      <div class="icon" id="messageIcon"></div>
+      <p id="messageText"></p>
+      <button class="btn-secondary" id="closeBtn">Close This Tab</button>
+    </div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.js"></script>
+  <script>
+    // The Apps Script page passes its own origin here so we can send the
+    // result back to exactly that origin (not a wildcard) — see the
+    // comment on postMessage() below.
+    const params = new URLSearchParams(window.location.search);
+    const openerOrigin = params.get('opener');
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const hint = document.getElementById('hint');
+    const scanScreen = document.getElementById('scanScreen');
+    const messageScreen = document.getElementById('messageScreen');
+    const messageIcon = document.getElementById('messageIcon');
+    const messageText = document.getElementById('messageText');
+    document.getElementById('closeBtn').addEventListener('click', () => window.close());
+
+    let stream = null;
+    let stopped = false;
+
+    function showMessage(kind, iconHtml, text, showCloseOnly) {
+      scanScreen.style.display = 'none';
+      messageScreen.style.display = 'flex';
+      messageScreen.className = 'message ' + kind;
+      messageIcon.innerHTML = iconHtml;
+      messageText.textContent = text;
+    }
+
+    function sendResult(decodedText) {
+      if (!window.opener || !openerOrigin) {
+        // Opened directly (not via the Apps Script "Scan QR Code" button) —
+        // nothing to send it back to. Just show the result.
+        showMessage('success', '✓', 'Scanned: ' + decodedText + ' — but this page was not opened from the check-in app, so nothing was sent back.');
+        return;
+      }
+      // Send only to the exact origin that opened us — never a wildcard —
+      // so a malicious page can't spoof being the Apps Script app and
+      // harvest scan results.
+      window.opener.postMessage({ source: 'qr-scanner', text: decodedText }, openerOrigin);
+      showMessage('success', '✓', 'Scanned successfully — you can return to the other tab.');
+      stopCamera();
+      setTimeout(() => { try { window.close(); } catch (e) {} }, 700);
+    }
+
+    function stopCamera() {
+      stopped = true;
+      if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    }
+
+    async function start() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showMessage('error', '⚠', "Camera scanning isn't supported in this browser.");
+        return;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } } });
+      } catch (e1) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        } catch (e2) {
+          if (e2 && e2.name === 'NotFoundError') {
+            showMessage('error', '⚠', 'No camera was found on this device.');
+          } else {
+            showMessage('error', '⚠', 'Camera access was denied. Please allow camera access for this page and reload, or close this tab and use manual search instead.');
+          }
+          return;
+        }
+      }
+      video.srcObject = stream;
+      await video.play().catch(() => {});
+      hint.textContent = 'Point the camera at the QR code';
+      requestAnimationFrame(scanLoop);
+    }
+
+    function scanLoop() {
+      if (stopped) return;
+      if (video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = window.jsQR ? window.jsQR(imageData.data, imageData.width, imageData.height) : null;
+        if (code && code.data) {
+          sendResult(code.data);
+          return;
+        }
+      }
+      requestAnimationFrame(scanLoop);
+    }
+
+    window.addEventListener('beforeunload', stopCamera);
+    start();
+  </script>
+</body>
+</html>
